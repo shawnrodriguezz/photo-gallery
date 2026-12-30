@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Endless photo gallery</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:#000;color:#fff;font:16px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden;overscroll-behavior:none}
+#view{position:fixed;inset:0;overflow:clip;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}
+#view.drag{cursor:grabbing}
+#stage{position:absolute;left:0;top:0;will-change:transform}
+.tile{position:absolute;padding:0;border:0;background:#141414;cursor:inherit;overflow:hidden}
+.tile img{display:block;width:100%;height:100%;opacity:0;transition:opacity .35s;pointer-events:none}
+.tile img.on{opacity:1}
+.tile:focus-visible{outline:3px solid #fff;outline-offset:-3px}
+#hint{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);width:max-content;max-width:calc(100% - 32px);padding:10px 18px;border-radius:99px;background:#000c;text-align:center;pointer-events:none;transition:opacity .5s}
+#hint.off{opacity:0}
+dialog{width:100vw;height:100vh;height:100dvh;max-width:none;max-height:none;margin:0;padding:0;border:0;background:#000;color:#fff;overflow:hidden;opacity:0;transition:opacity .4s ease}
+dialog.on{opacity:1}
+dialog::backdrop{background:none}
+#big{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+.bar{position:absolute;top:12px;right:12px;display:flex;gap:8px}
+.bar button{min-height:44px;padding:0 20px;border:0;border-radius:99px;background:#fff;color:#000;font:inherit;font-weight:600;cursor:pointer}
+.bar button+button{background:#2b2b2b;color:#fff}
+.bar button:focus-visible{outline:3px solid #6af;outline-offset:2px}
+#msg{position:absolute;left:0;right:0;bottom:24px;margin:0;padding:0 16px;text-align:center;text-shadow:0 0 6px #000,0 0 2px #000;pointer-events:none}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<main id="view" aria-label="Photo gallery. Drag, scroll or use the arrow keys to move in any direction."><div id="stage"></div></main>
+<div id="hint">Drag or scroll in any direction</div>
+<dialog id="box" aria-label="Full screen photo">
+  <img id="big" alt="Selected photo">
+  <div class="bar"><button id="save">Save</button><button id="close">Close</button></div>
+  <p id="msg" role="status"></p>
+</dialog>
+<script>
+{
+// ---- Settings you may want to change ----
+const GAP = 10;            // border between photos, in pixels, the same everywhere
+const MAX_COLUMN = 340;    // widest a column can be, in pixels
+const THUMBS = 'photos/thumb/', FULL = 'photos/full/';
+
+const $ = id => document.getElementById(id);
+const view = $('view'), stage = $('stage'), hint = $('hint'), box = $('box'), big = $('big'), msg = $('msg');
+const calm = matchMedia('(prefers-reduced-motion:reduce)');
+let photos = [], vw = 0, vh = 0, colW = 0;
+let camX = 0, camY = 0, velX = 0, velY = 0, frame = 0, last = 0;
+let columns = new Map();   // column number -> {items, top, bottom}
+let placed = [];           // for each photo, where its copies are
+const tiles = new Map();   // item -> element on screen
+
+// Pick a random photo, keeping copies of the same photo far apart.
+function pick(x, y) {
+  const reach = Math.max(vw, vh) * 1.2;
+  let best = 0, bestD = -1;
+  const start = Math.random() * photos.length | 0;
+  const order = photos.map((_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.random() * (i + 1) | 0; [order[i], order[j]] = [order[j], order[i]]; }
+  for (const i of order) {
+    let d = Infinity;
+    for (const p of placed[i]) d = Math.min(d, Math.hypot(p.x - x, p.y - y));
+    if (d > reach) return i;
+    if (d > bestD) { bestD = d; best = i; }
+  }
+  return best;
+}
+
+function add(col, x, down) {
+  const i = pick(x, down ? col.bottom : col.top), p = photos[i];
+  const h = Math.round(colW * p.h / p.w);
+  const y = down ? col.bottom : col.top - GAP - h;
+  const item = { p, x, y, h };
+  if (down) { col.items.push(item); col.bottom = y + h + GAP; }
+  else { col.items.unshift(item); col.top = y; }
+  placed[i].push(item);
+}
+
+function draw() {
+  if (!photos.length) return;
+  const step = colW + GAP, padX = step, padY = vh * .6;
+  const y0 = camY - padY, y1 = camY + vh + padY, keep = new Set();
+  for (let c = Math.floor((camX - padX) / step); c * step < camX + vw + padX; c++) {
+    let col = columns.get(c);
+    if (!col) {
+      const y = Math.round(camY - Math.random() * colW * 1.4);
+      columns.set(c, col = { items: [], top: y, bottom: y });
+    }
+    while (col.bottom < y1) add(col, c * step, true);
+    while (col.top > y0) add(col, c * step, false);
+    // find the first photo in range by halving, so long columns stay fast
+    let lo = 0, hi = col.items.length;
+    while (lo < hi) { const m = lo + hi >> 1; if (col.items[m].y + col.items[m].h < y0) lo = m + 1; else hi = m; }
+    for (; lo < col.items.length && col.items[lo].y < y1; lo++) keep.add(col.items[lo]);
+  }
+  for (const [item, el] of tiles) if (!keep.has(item)) { el.remove(); tiles.delete(item); }
+  for (const item of keep) if (!tiles.has(item)) {
+    const el = document.createElement('button'), img = new Image();
+    el.className = 'tile'; el.item = item; el.setAttribute('aria-label', 'Open photo');
+    el.style.cssText = `left:${item.x}px;top:${item.y}px;width:${colW}px;height:${item.h}px`;
+    img.alt = ''; img.draggable = false; img.onload = () => img.classList.add('on');
+    img.src = THUMBS + encodeURIComponent(item.p.name);
+    el.append(img); stage.append(el); tiles.set(item, el);
+  }
+  stage.style.transform = `translate3d(${-camX}px,${-camY}px,0)`;
+}
+
+function move(dx, dy) { camX += dx; camY += dy; hint.classList.add('off'); request(); }
+function request() { if (!frame) { last = performance.now(); frame = requestAnimationFrame(tick); } }
+function tick(now) {
+  frame = 0;
+  const dt = Math.min(now - last, 40);
+  if (!pointer && Math.hypot(velX, velY) > .02) {
+    camX += velX * dt; camY += velY * dt;
+    const f = Math.exp(-dt / 325); velX *= f; velY *= f;
+    draw(); last = now; frame = requestAnimationFrame(tick);
+  } else { if (!pointer) velX = velY = 0; draw(); }
+}
+
+// ---- Drag and swipe ----
+let pointer = null, moved = false;
+view.addEventListener('pointerdown', e => {
+  if (pointer || e.button) return;
+  moved = Math.hypot(velX, velY) > .1;   // a tap while gliding just stops it
+  velX = velY = 0;
+  pointer = { id: e.pointerId, x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t: e.timeStamp };
+});
+view.addEventListener('pointermove', e => {
+  if (!pointer || e.pointerId !== pointer.id) return;
+  if (!pointer.on) {
+    if (Math.hypot(e.clientX - pointer.x0, e.clientY - pointer.y0) < 6) return;
+    pointer.on = moved = true; view.setPointerCapture(e.pointerId); view.classList.add('drag');
+  }
+  const dx = pointer.x - e.clientX, dy = pointer.y - e.clientY, dt = Math.max(e.timeStamp - pointer.t, 1);
+  velX = velX * .6 + dx / dt * .4; velY = velY * .6 + dy / dt * .4;
+  Object.assign(pointer, { x: e.clientX, y: e.clientY, t: e.timeStamp });
+  move(dx, dy);
+});
+function drop(e) {
+  if (!pointer || e.pointerId !== pointer.id) return;
+  if (!pointer.on || calm.matches || e.timeStamp - pointer.t > 80 || e.type === 'pointercancel') velX = velY = 0;
+  pointer = null; view.classList.remove('drag'); request();
+}
+addEventListener('pointerup', drop); addEventListener('pointercancel', drop);
+
+// ---- Wheel, trackpad and keyboard ----
+view.addEventListener('wheel', e => {
+  if (e.ctrlKey) return;
+  e.preventDefault(); velX = velY = 0;
+  const k = e.deltaMode === 1 ? 20 : e.deltaMode === 2 ? vh : 1;
+  if (e.shiftKey && !e.deltaX) move(e.deltaY * k, 0); else move(e.deltaX * k, e.deltaY * k);
+}, { passive: false });
+addEventListener('keydown', e => {
+  if (box.open) return;
+  const d = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[e.key];
+  if (!d) return;
+  e.preventDefault();
+  if (calm.matches) move(d[0] * 120, d[1] * 120);
+  else { velX = d[0] * 1.1; velY = d[1] * 1.1; move(0, 0); }
+});
+stage.addEventListener('focusin', e => {   // tabbing to a photo off screen brings it into view
+  const t = e.target.item; if (!t || !e.target.matches(':focus-visible')) return;
+  if (t.x < camX || t.x + colW > camX + vw) camX = t.x - (vw - colW) / 2;
+  if (t.y < camY || t.y + t.h > camY + vh) camY = t.y - (vh - t.h) / 2;
+  request();
+});
+
+// ---- Full screen photo and saving ----
+let open = null, blob = null;
+view.addEventListener('click', e => {
+  const el = e.target.closest('.tile');
+  if (!el || (moved && e.detail)) return;
+  velX = velY = 0;
+  const p = open = el.item.p; blob = null; msg.textContent = '';
+  big.src = THUMBS + encodeURIComponent(p.name);          // show the small one at once
+  box.showModal(); box.offsetWidth; box.classList.add('on');   // fade in
+  fetch(FULL + encodeURIComponent(p.name)).then(r => { if (!r.ok) throw 0; return r.blob(); }).then(b => {
+    if (open !== p) return;
+    blob = b; const url = URL.createObjectURL(b);
+    big.onload = () => { URL.revokeObjectURL(url); big.onload = null; };
+    big.src = url;
+  }).catch(() => { if (open === p) msg.textContent = 'The full size photo did not load. Close it and try again.'; });
+});
+const FADE = 400;          // same length as the dialog transition in the styles above
+function shut() {          // fade out, then close
+  if (!box.classList.contains('on')) return;
+  box.classList.remove('on');
+  setTimeout(() => box.close(), calm.matches ? 0 : FADE);
+}
+$('close').onclick = big.onclick = shut;
+box.addEventListener('cancel', e => { e.preventDefault(); shut(); });   // Esc key
+box.addEventListener('close', () => { box.classList.remove('on'); open = blob = null; big.onload = null; big.removeAttribute('src'); });
+
+const inClaude = window.claude?.use ? window.claude.use('downloads') : null;
+$('save').onclick = async () => {
+  if (!blob) { msg.textContent = 'Still loading. Try again in a moment.'; return; }
+  const name = open.name, data = blob;
+  msg.textContent = '';
+  try {
+    if (inClaude) {
+      const d = await inClaude;
+      if (!d) { msg.textContent = 'Saving is not available in this preview.'; return; }
+      await d.save({ filename: name, data });
+      return;
+    }
+    const file = new File([data], name, { type: data.type });
+    if (matchMedia('(pointer:coarse)').matches && navigator.canShare?.({ files: [file] })) {
+      await navigator.share({ files: [file] });          // phones: opens the menu with Save Image
+      return;
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(data); a.download = name; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  } catch (err) {
+    if (err?.name !== 'AbortError') msg.textContent = 'The photo was not saved.';
+  }
+};
+
+// ---- Start ----
+function size() {
+  vw = innerWidth; vh = innerHeight;
+  const w = Math.round(Math.min(MAX_COLUMN, vw * .46));
+  if (w !== colW) {
+    colW = w; columns = new Map(); placed = photos.map(() => []);
+    for (const el of tiles.values()) el.remove();
+    tiles.clear();
+  }
+  draw();
+}
+addEventListener('resize', size);
+fetch('photos.json').then(r => r.json()).then(list => { photos = list; colW = 0; size(); })
+  .catch(() => { hint.textContent = 'The photos did not load. Please refresh the page.'; });
+}
+</script>
+</body>
+</html>
