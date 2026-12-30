@@ -1,0 +1,7 @@
+pillow
+pillow-heif
+tifffile
+imagecodecs
+numpy
+google-auth
+requests
