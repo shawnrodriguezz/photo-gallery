@@ -1,0 +1,53 @@
+name: Update photo gallery
+on:
+  schedule:
+    - cron: '17,47 * * * *'     # twice an hour
+  workflow_dispatch:            # adds a "Run workflow" button
+  push:
+    branches: [main]
+permissions:
+  contents: write               # for the small monthly commit below
+  pages: write
+  id-token: write
+concurrency:
+  group: pages
+  cancel-in-progress: false
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - run: pip install -r requirements.txt
+      - uses: actions/cache@v5
+        with:
+          path: cache
+          key: photos-${{ github.run_id }}
+          restore-keys: photos-
+      - name: Copy new photos from Google Drive
+        run: python sync.py
+        env:
+          GOOGLE_KEY: ${{ secrets.GOOGLE_KEY }}
+          DRIVE_FOLDER: ${{ secrets.DRIVE_FOLDER }}
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: public
+      - id: deploy
+        uses: actions/deploy-pages@v4
+      - name: Keep the schedule alive
+        # GitHub turns off schedules after 60 days with no changes in the repository
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt 2592000 ]; then
+            git config user.name "photo-gallery"
+            git config user.email "photo-gallery@users.noreply.github.com"
+            git commit --allow-empty -m "Monthly check-in"
+            git push
+          fi
