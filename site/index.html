@@ -12,6 +12,8 @@ html,body{height:100%;margin:0;background:#000;color:#fff;font:16px/1.4 system-u
 #view.drag{cursor:grabbing}
 #stage{position:absolute;left:0;top:0;will-change:transform}
 .tile{position:absolute;padding:0;border:0;background:#141414;cursor:inherit;overflow:hidden}
+.tile{transition:opacity .7s ease}
+.tile.wait{opacity:0}
 .tile img{display:block;width:100%;height:100%;opacity:0;transition:opacity .35s;pointer-events:none}
 .tile img.on{opacity:1}
 .tile:focus-visible{outline:3px solid #fff;outline-offset:-3px}
@@ -102,6 +104,7 @@ function draw() {
     el.className = 'tile'; el.item = item; el.setAttribute('aria-label', 'Open photo');
     el.style.cssText = `left:${item.x}px;top:${item.y}px;width:${colW}px;height:${item.h}px`;
     img.alt = ''; img.draggable = false; img.onload = () => img.classList.add('on');
+    el.ready = new Promise(done => { img.addEventListener('load', done); img.addEventListener('error', done); });
     img.src = THUMBS + encodeURIComponent(item.p.name);
     el.append(img); stage.append(el); tiles.set(item, el);
   }
@@ -219,6 +222,37 @@ $('save').onclick = async () => {
   }
 };
 
+// ---- Opening: the centre photo first, then the rest from the inside out ----
+const FIRST = 250;         // pause after the centre photo appears, in milliseconds
+const SPREAD = 1400;       // time for the rest to reach the edges, in milliseconds
+let opening = 0;
+async function intro() {
+  const run = ++opening, pause = ms => new Promise(done => setTimeout(done, ms));
+  const far = t => Math.hypot(t.x + colW / 2 - camX - vw / 2, t.y + t.h / 2 - camY - vh / 2);
+  const mid = [...tiles.keys()].sort((a, b) => far(a) - far(b))[0];
+  if (!mid) return;
+  camX = Math.round(mid.x + colW / 2 - vw / 2); camY = Math.round(mid.y + mid.h / 2 - vh / 2);
+  draw();                  // put that photo exactly in the middle
+  if (calm.matches) return;
+  const rest = [...tiles].filter(([t]) => t !== mid &&
+    t.x < camX + vw && t.x + colW > camX && t.y < camY + vh && t.y + t.h > camY).map(([t, el]) => [far(t), el]);
+  const centre = tiles.get(mid), near = Math.min(...rest.map(r => r[0])), edge = Math.max(...rest.map(r => r[0]));
+  for (const el of [centre, ...rest.map(r => r[1])]) { el.style.transition = 'none'; el.classList.add('wait'); }
+  stage.offsetWidth;
+  for (const el of [centre, ...rest.map(r => r[1])]) el.style.transition = '';
+  hint.classList.add('off'); let touched = false;
+  const touch = () => { touched = true; };
+  for (const e of ['pointerdown', 'wheel', 'keydown']) addEventListener(e, touch, { once: true, passive: true });
+  await Promise.race([centre.ready, pause(3000)]);
+  centre.classList.remove('wait');
+  await pause(FIRST);
+  await Promise.all(rest.map(async ([d, el]) => {
+    await Promise.all([pause(SPREAD * (d - near) / (edge - near || 1)), Promise.race([el.ready, pause(6000)])]);
+    el.classList.remove('wait');
+  }));
+  if (run === opening && !touched) hint.classList.remove('off');
+}
+
 // ---- Start ----
 function size() {
   vw = innerWidth; vh = innerHeight;
@@ -231,7 +265,7 @@ function size() {
   draw();
 }
 addEventListener('resize', size);
-fetch('photos.json').then(r => r.json()).then(list => { photos = list; colW = 0; size(); })
+fetch('photos.json').then(r => r.json()).then(list => { photos = list; colW = 0; size(); intro(); })
   .catch(() => { hint.textContent = 'The photos did not load. Please refresh the page.'; });
 }
 </script>
